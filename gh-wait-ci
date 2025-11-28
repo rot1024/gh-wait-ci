@@ -1,0 +1,109 @@
+#!/usr/bin/env bash
+# ===== Configuration =====
+INTERVAL_SEC="${INTERVAL_SEC:-5}"          # Polling interval (seconds)
+TIMEOUT_SEC="${TIMEOUT_SEC:-1800}"         # Timeout (seconds, default 30 minutes)
+
+log() {
+  echo "[wait-ci] $*"
+}
+
+error() {
+  echo "[wait-ci][ERROR] $*" >&2
+}
+
+# ===== Prerequisites check =====
+if ! command -v gh >/dev/null 2>&1; then
+  error "gh command not found. Please install GitHub CLI."
+  exit 1
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  error "jq command not found. Please install jq."
+  exit 1
+fi
+
+if ! git rev-parse --is-inside-work-tree >/dev/null 2>&1; then
+  error "Please run inside a git repository."
+  exit 1
+fi
+
+# ===== Get current repository info =====
+BRANCH="$(git rev-parse --abbrev-ref HEAD)"
+SHA="$(git rev-parse HEAD)"
+
+REPO_FULL="$(gh repo view --json nameWithOwner -q .nameWithOwner 2>/dev/null)"
+if [[ -z "${REPO_FULL}" ]]; then
+  error "Please check if you are logged in with 'gh auth login' and the remote is GitHub."
+  exit 1
+fi
+
+OWNER="${REPO_FULL%%/*}"
+REPO="${REPO_FULL##*/}"
+
+log "Repository : ${OWNER}/${REPO}"
+log "Branch     : ${BRANCH}"
+log "Commit SHA : ${SHA}"
+log "Interval   : ${INTERVAL_SEC}s, Timeout: ${TIMEOUT_SEC}s"
+
+START_TS="$(date +%s)"
+
+# ===== Main loop =====
+while :; do
+  NOW_TS="$(date +%s)"
+  ELAPSED=$((NOW_TS - START_TS))
+
+  if (( ELAPSED > TIMEOUT_SEC )); then
+    error "Timed out after ${TIMEOUT_SEC} seconds"
+    exit 1
+  fi
+
+  # Fetch workflow runs from GitHub Actions
+  if ! JSON="$(gh api "repos/${OWNER}/${REPO}/actions/runs?per_page=50" 2>/dev/null)"; then
+    log "Failed to fetch GitHub API. Retrying..."
+    sleep "${INTERVAL_SEC}"
+    continue
+  fi
+
+  # Filter runs matching current branch and SHA
+  RUNS_JSON="$(echo "${JSON}" | jq --arg sha "${SHA}" --arg branch "${BRANCH}" '
+    (.workflow_runs // [])
+    | map(select(.head_branch == $branch and .head_sha == $sha))
+  ')"
+
+  RUN_COUNT="$(echo "${RUNS_JSON}" | jq 'length')"
+
+  if [[ "${RUN_COUNT}" -eq 0 ]]; then
+    log "No workflow runs found for this commit yet (branch=${BRANCH}, sha=${SHA:0:7})"
+    sleep "${INTERVAL_SEC}"
+    continue
+  fi
+
+  log "Found ${RUN_COUNT} workflow run(s)"
+  echo "${RUNS_JSON}" | jq -r '
+    .[] | "  id=\(.id) status=\(.status) conclusion=\(.conclusion // "null")"
+  '
+
+  # If any run is not completed, still in progress
+  if echo "${RUNS_JSON}" | jq -e '.[] | select(.status != "completed")' >/dev/null; then
+    log "Some runs are still in progress. Waiting..."
+    sleep "${INTERVAL_SEC}"
+    continue
+  fi
+
+  # At this point, all runs for this SHA are completed
+
+  # If any run is not successful, treat as failure
+  if echo "${RUNS_JSON}" | jq -e '.[] | select(.conclusion != "success")' >/dev/null; then
+    log "❌ CI FAILED for commit ${SHA:0:7}"
+    echo "${RUNS_JSON}" | jq -r '
+      .[]
+      | select(.conclusion != "success")
+      | " - \(.name // "workflow") : \(.conclusion // "unknown") (\(.html_url))"
+    '
+    exit 1
+  fi
+
+  # All runs succeeded
+  log "✅ CI PASSED for commit ${SHA:0:7}"
+  exit 0
+done
